@@ -1,0 +1,778 @@
+import os, io, re, ast, inspect, json, time, random, operator, datetime as dt
+from collections import defaultdict, deque
+import discord
+from discord import app_commands
+from discord.ext import commands, tasks
+from anthropic import AsyncAnthropic
+
+ai = AsyncAnthropic()  # ANTHROPIC_API_KEY yoksa sadece yapay zekâ çalışmaz
+SISTEM = """Sen her konuda yardımcı olan bir Discord asistanısın. Kullanıcının dilinde,
+kısa ve samimi cevap ver. Bilmediğini uydurma. Sunucu bilgileri: (buraya yaz)"""
+KUFURLER = ["amk", "aq", "orospu", "piç", "siktir", "yarrak"]  # istediğini ekle
+BASLADI = time.time()
+sessiz = discord.AllowedMentions.none()
+
+VERI = os.path.join(os.getenv("DATA_DIR", "."), "veri.json")
+try:
+    with open(VERI, encoding="utf-8") as f:
+        db = json.load(f)
+except FileNotFoundError:
+    db = {}
+for k in ("xp", "cekilis", "ayar", "uyari", "afk", "hatirlat"):
+    db.setdefault(k, [] if k == "hatirlat" else {})
+
+
+def kaydet():
+    with open(VERI + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(db, f)
+    os.replace(VERI + ".tmp", VERI)
+
+
+def ayar(gid):
+    return db["ayar"].setdefault(str(gid), {})
+
+
+def kanal_al(guild, anahtar):
+    return guild.get_channel(ayar(guild.id).get(anahtar, 0))
+
+
+async def logla(guild, metin, dosya=None):
+    k = kanal_al(guild, "log")
+    if k:
+        try:
+            await k.send(metin[:2000], file=dosya, allowed_mentions=sessiz)
+        except discord.HTTPException as e:
+            print("Log hatası:", e)
+
+
+MAVI, YESIL, KIRMIZI, ALTIN, MOR = 0x3498DB, 0x2ECC71, 0xE74C3C, 0xF1C40F, 0x9B59B6
+
+
+def kart(metin="", baslik=None, renk=MAVI, resim=None):
+    e = discord.Embed(title=baslik, description=metin[:4096], color=renk,
+                      timestamp=discord.utils.utcnow())
+    if resim:
+        e.set_thumbnail(url=resim)
+    return e
+
+
+async def cevapla(i, metin, gizli=True, baslik=None, renk=MAVI, resim=None):
+    await i.response.send_message(embed=kart(metin, baslik, renk, resim), ephemeral=gizli,
+                                  allowed_mentions=sessiz)
+
+
+def ustun_mu(i, uye):
+    return uye != i.guild.owner and (i.user == i.guild.owner or i.user.top_role > uye.top_role)
+
+
+def guvenli_rol(rol):
+    p = rol.permissions
+    tehlikeli = (p.administrator or p.manage_guild or p.manage_roles or p.manage_channels
+                 or p.ban_members or p.kick_members or p.manage_messages or p.moderate_members
+                 or p.manage_webhooks or p.mention_everyone)
+    return not tehlikeli and rol.is_assignable()
+
+
+# ================= TICKET =================
+def ticket_mi(kanal):
+    return getattr(kanal, "name", "").startswith("ticket-")
+
+
+async def ticket_kapat(i):
+    kanal = i.channel
+    yetkili = i.user.guild_permissions.manage_channels
+    if not ticket_mi(kanal) or not (yetkili or kanal.name == f"ticket-{i.user.id}"):
+        return await cevapla(i, "Bunu burada yapamazsın.")
+    await i.response.send_message("Kapatılıyor...")
+    satirlar = [f"[{m.created_at:%d.%m %H:%M}] {m.author}: {m.clean_content}"
+                async for m in kanal.history(limit=500, oldest_first=True)]
+    dosya = discord.File(io.BytesIO("\n".join(satirlar).encode()), f"{kanal.name}.txt")
+    await logla(i.guild, f"🎫 {kanal.name} kapatıldı ({i.user})", dosya)
+    await kanal.delete()
+
+
+class TicketIci(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Devral", emoji="👤", custom_id="ticket_devral")
+    async def devral(self, i: discord.Interaction, _):
+        if not i.user.guild_permissions.manage_channels:
+            return await cevapla(i, "Sadece yetkililer devralabilir.")
+        await i.response.send_message(f"👤 Ticket {i.user.mention} tarafından devralındı.")
+        await i.channel.edit(topic="devralindi")
+
+    @discord.ui.button(label="Kapat", emoji="🔒", style=discord.ButtonStyle.danger, custom_id="ticket_kapat")
+    async def kapat_btn(self, i: discord.Interaction, _):
+        await ticket_kapat(i)
+
+
+class TicketButonu(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="🎫 Ticket Aç", style=discord.ButtonStyle.primary, custom_id="ticket_ac")
+    async def ac(self, i: discord.Interaction, _):
+        await i.response.defer(ephemeral=True)
+        ad = f"ticket-{i.user.id}"
+        kanal = discord.utils.get(i.guild.text_channels, name=ad)
+        if not kanal:
+            gor = discord.PermissionOverwrite(view_channel=True, send_messages=True)
+            izin = {i.guild.default_role: discord.PermissionOverwrite(view_channel=False),
+                    i.user: gor, i.guild.me: gor}
+            yetkili = i.guild.get_role(ayar(i.guild.id).get("yetkili", 0))
+            if yetkili:
+                izin[yetkili] = gor
+            kanal = await i.guild.create_text_channel(ad, overwrites=izin, category=i.channel.category)
+            await kanal.send(i.user.mention, view=TicketIci(), embed=kart(
+                "Merhaba! 👋 Size nasıl yardımcı olabilirim?", "🎫 Destek Talebi", MOR,
+                i.user.display_avatar.url))
+            await logla(i.guild, f"🎫 {i.user} ticket açtı")
+        await i.followup.send(f"Ticket kanalın: {kanal.mention}", ephemeral=True)
+
+
+# ================= BUTONLA ROL =================
+class RolButonu(discord.ui.DynamicItem[discord.ui.Button], template=r"rol:(?P<id>\d+)"):
+    def __init__(self, rid, etiket="Rol"):
+        super().__init__(discord.ui.Button(label=etiket, custom_id=f"rol:{rid}",
+                                           style=discord.ButtonStyle.secondary))
+        self.rid = rid
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(int(match["id"]), item.label)
+
+    async def callback(self, i: discord.Interaction):
+        rol = i.guild.get_role(self.rid)
+        if not rol or not guvenli_rol(rol):
+            return await cevapla(i, "Bu rol verilemiyor.")
+        if rol in i.user.roles:
+            await i.user.remove_roles(rol)
+            return await cevapla(i, f"{rol.name} rolü kaldırıldı.")
+        await i.user.add_roles(rol)
+        await cevapla(i, f"{rol.name} rolü verildi.")
+
+
+# ================= ÇEKİLİŞ =================
+def cekilis_karti(c):
+    e = kart(f"## 🎁 {c['odul']}\nKatılmak için **🎉 Katıl** butonuna bas!", "🎊 ÇEKİLİŞ 🎊", ALTIN)
+    e.add_field(name="⏰ Bitiş", value=f"<t:{c['bitis']}:R>")
+    e.add_field(name="🏆 Kazanan", value=str(c["kazanan"]))
+    e.add_field(name="👥 Katılımcı", value=str(len(c["katilan"])))
+    if c.get("rol"):
+        e.add_field(name="🔒 Şart", value=f"<@&{c['rol']}>")
+    return e
+
+
+class CekilisButonu(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="🎉 Katıl", style=discord.ButtonStyle.success, custom_id="cekilis_katil")
+    async def katil(self, i: discord.Interaction, _):
+        c = db["cekilis"].get(str(i.message.id))
+        if not c or c.get("bitti"):
+            return await cevapla(i, "Çekiliş bitmiş.")
+        if c.get("rol") and not i.user.get_role(c["rol"]):
+            return await cevapla(i, f"Katılmak için <@&{c['rol']}> rolü gerekli.")
+        if i.user.id in c["katilan"]:
+            return await cevapla(i, "Zaten katıldın.")
+        c["katilan"].append(i.user.id)
+        kaydet()
+        await i.response.edit_message(embed=cekilis_karti(c))
+        await i.followup.send("Katıldın, bol şans! 🍀", ephemeral=True)
+
+
+async def cekilis_bitir(c):
+    c["bitti"] = True
+    kaydet()
+    kanal = bot.get_channel(c["kanal"])
+    if kanal:
+        secilen = random.sample(c["katilan"], min(c["kazanan"], len(c["katilan"])))
+        sonuc = ", ".join(f"<@{u}>" for u in secilen) or "Katılan olmadı"
+        try:
+            await kanal.send(sonuc if secilen else None, embed=kart(
+                f"## 🎁 {c['odul']}\n🏆 **Kazanan:** {sonuc}\n👥 Katılımcı: {len(c['katilan'])}",
+                "🎉 ÇEKİLİŞ SONUÇLANDI 🎉", YESIL))
+        except discord.HTTPException as e:
+            print("Çekiliş hatası:", e)
+
+
+@tasks.loop(seconds=10)
+async def zamanlayici():
+    for c in list(db["cekilis"].values()):
+        if not c.get("bitti") and time.time() >= c["bitis"]:
+            await cekilis_bitir(c)
+    for h in list(db["hatirlat"]):
+        if time.time() < h["zaman"]:
+            continue
+        db["hatirlat"].remove(h)
+        kaydet()
+        kanal = bot.get_channel(h["kanal"])
+        if kanal:
+            try:
+                await kanal.send(f"⏰ <@{h['kisi']}> hatırlatma: {h['not']}",
+                                 allowed_mentions=discord.AllowedMentions(everyone=False, roles=False))
+            except discord.HTTPException as e:
+                print("Hatırlatma hatası:", e)
+
+
+# ================= BOT =================
+class Bot(commands.Bot):
+    async def setup_hook(self):
+        for v in (TicketButonu(), TicketIci(), CekilisButonu()):
+            self.add_view(v)
+        self.add_dynamic_items(RolButonu)
+        zamanlayici.before_loop(self.wait_until_ready)
+        zamanlayici.start()
+        await self.tree.sync()
+
+
+intents = discord.Intents.default()
+intents.message_content = True
+intents.members = True
+bot = Bot(command_prefix="!", intents=intents)
+tree = bot.tree
+
+
+def komut(ad, aciklama, izin=None, grup=None):
+    def sar(f):
+        if izin:
+            f = app_commands.default_permissions(**{izin: True})(f)
+            f = app_commands.checks.has_permissions(**{izin: True})(f)
+        tr = {"uye": "üye", "odul": "ödül", "dakika": "dakika", "kazanan": "kazanan_sayısı",
+              "rol_sarti": "şart_rolü", "mesaj_id": "mesaj_id", "secenek1": "seçenek1",
+              "secenek2": "seçenek2", "secenek3": "seçenek3", "baslik": "başlık",
+              "kullanici_id": "kullanıcı_id", "yazi": "yazı", "not_": "not", "islem_": "işlem"}
+        adlar = {p: tr[p] for p in inspect.signature(f).parameters if p in tr}
+        if adlar:
+            f = app_commands.rename(**adlar)(f)
+        f = app_commands.guild_only()(f)
+        return (grup or tree).command(name=ad, description=aciklama)(f)
+    return sar
+
+
+# ---------- AYARLAR ----------
+ayarlar = app_commands.Group(name="ayar", description="Sunucu ayarları", guild_only=True,
+                             default_permissions=discord.Permissions(administrator=True))
+tree.add_command(ayarlar)
+
+
+async def yonetici(i):
+    if i.user.guild_permissions.administrator:
+        return True
+    await cevapla(i, "Bunun için yönetici olmalısın.")
+    return False
+
+
+async def ayarla(i, anahtar, deger):
+    if not await yonetici(i):
+        return
+    ayar(i.guild_id)[anahtar] = deger
+    kaydet()
+    await cevapla(i, "✅ Ayar kaydedildi.")
+
+
+@ayarlar.command(name="log", description="Log kanalı")
+async def ayar_log(i: discord.Interaction, kanal: discord.TextChannel):
+    await ayarla(i, "log", kanal.id)
+
+
+@ayarlar.command(name="hoşgeldin", description="Hoş geldin / ayrılma kanalı")
+async def ayar_hg(i: discord.Interaction, kanal: discord.TextChannel):
+    await ayarla(i, "hosgeldin", kanal.id)
+
+
+@ayarlar.command(name="otorol", description="Yeni gelene verilecek rol")
+async def ayar_rol(i: discord.Interaction, rol: discord.Role):
+    if not guvenli_rol(rol):
+        return await cevapla(i, "Bu rol yetkili ya da botun rolünden yüksek.")
+    await ayarla(i, "otorol", rol.id)
+
+
+@ayarlar.command(name="yetkili", description="Ticket yetkili rolü")
+async def ayar_yetkili(i: discord.Interaction, rol: discord.Role):
+    await ayarla(i, "yetkili", rol.id)
+
+
+@ayarlar.command(name="automod", description="Link, küfür, spam korumasını aç/kapat")
+async def ayar_automod(i: discord.Interaction, acik: bool):
+    await ayarla(i, "automod", acik)
+
+
+@ayarlar.command(name="özelses", description="Girince kişiye özel ses odası açan kanal")
+async def ayar_ses(i: discord.Interaction, kanal: discord.VoiceChannel):
+    await ayarla(i, "ozelses", kanal.id)
+
+
+# ---------- MODERASYON ----------
+async def islem(i, uye, is_, yazi, sebep):
+    if not ustun_mu(i, uye):
+        return await cevapla(i, "Bu üyeye işlem yapamazsın.")
+    await is_()
+    await cevapla(i, f"**{uye}** {yazi}\n📝 Sebep: {sebep}", False, "🛡️ Moderasyon", KIRMIZI,
+                  uye.display_avatar.url)
+    await logla(i.guild, f"🛡️ {i.user} → {uye} {yazi}: {sebep}")
+
+
+@komut("ban", "Üyeyi banla", "ban_members")
+async def ban(i: discord.Interaction, uye: discord.Member, sebep: str = "Belirtilmedi"):
+    await islem(i, uye, lambda: uye.ban(reason=sebep), "banlandı", sebep)
+
+
+@komut("unban", "Banı kaldır (kullanıcı ID)", "ban_members")
+async def unban(i: discord.Interaction, kullanici_id: str):
+    if not kullanici_id.isdigit():
+        return await cevapla(i, "Geçerli bir ID yaz.")
+    await i.guild.unban(discord.Object(int(kullanici_id)))
+    await cevapla(i, "✅ Ban kaldırıldı.")
+
+
+@komut("kick", "Üyeyi at", "kick_members")
+async def kick(i: discord.Interaction, uye: discord.Member, sebep: str = "Belirtilmedi"):
+    await islem(i, uye, lambda: uye.kick(reason=sebep), "atıldı", sebep)
+
+
+@komut("mute", "Üyeyi sustur", "moderate_members")
+async def sustur(i: discord.Interaction, uye: discord.Member,
+                 dakika: app_commands.Range[int, 1, 40320], sebep: str = "Belirtilmedi"):
+    sure = dt.timedelta(minutes=dakika)
+    await islem(i, uye, lambda: uye.timeout(sure, reason=sebep), f"{dakika} dk susturuldu", sebep)
+
+
+@komut("unmute", "Susturmayı kaldır", "moderate_members")
+async def susturmaac(i: discord.Interaction, uye: discord.Member):
+    await islem(i, uye, lambda: uye.timeout(None), "susturması açıldı", "-")
+
+
+@komut("warn", "Üyeyi uyar", "moderate_members")
+async def uyar(i: discord.Interaction, uye: discord.Member, sebep: str):
+    async def ekle():
+        db["uyari"].setdefault(f"{i.guild_id}-{uye.id}", []).append(sebep)
+        kaydet()
+    await islem(i, uye, ekle, "uyarıldı", sebep)
+
+
+@komut("warnings", "Üyenin uyarıları", "moderate_members")
+async def uyarilar(i: discord.Interaction, uye: discord.Member):
+    liste = db["uyari"].get(f"{i.guild_id}-{uye.id}", [])
+    await cevapla(i, "\n".join(f"{n}. {s}" for n, s in enumerate(liste, 1)) or "Uyarısı yok.")
+
+
+@komut("temizle", "Mesaj sil", "manage_messages")
+async def sil(i: discord.Interaction, adet: app_commands.Range[int, 1, 100]):
+    await i.response.defer(ephemeral=True)
+    silinen = await i.channel.purge(limit=adet)
+    await i.followup.send(f"{len(silinen)} mesaj silindi.", ephemeral=True)
+
+
+async def yazma_ayari(i, deger, yazi):
+    izin = i.channel.overwrites_for(i.guild.default_role)
+    izin.send_messages = deger
+    await i.channel.set_permissions(i.guild.default_role, overwrite=izin)
+    await cevapla(i, yazi, gizli=False)
+
+
+@komut("kilitle", "Kanalı kilitle", "manage_channels")
+async def kilitle(i: discord.Interaction):
+    await yazma_ayari(i, False, "🔒 Kanal kilitlendi.")
+
+
+@komut("kilitaç", "Kanalın kilidini aç", "manage_channels")
+async def kilitac(i: discord.Interaction):
+    await yazma_ayari(i, None, "🔓 Kilit açıldı.")
+
+
+@komut("yavaşmod", "Yavaş mod (0 = kapalı)", "manage_channels")
+async def yavasmod(i: discord.Interaction, saniye: app_commands.Range[int, 0, 21600]):
+    await i.channel.edit(slowmode_delay=saniye)
+    await cevapla(i, f"🐢 Yavaş mod: {saniye} sn")
+
+
+# ---------- TICKET VE ROL KOMUTLARI ----------
+@komut("ticketpanel", "Ticket paneli kur", "administrator")
+async def ticketpanel(i: discord.Interaction):
+    await i.channel.send(embed=kart("Yardıma mı ihtiyacın var?\nAşağıdaki butona bas, özel kanalın açılsın.",
+                                    "🎫 DESTEK MERKEZİ", MOR), view=TicketButonu())
+    await cevapla(i, "Panel kuruldu.")
+
+
+@komut("kapat", "Ticket'ı kapat")
+async def kapat(i: discord.Interaction):
+    await ticket_kapat(i)
+
+
+@komut("ekle", "Ticket'a kişi ekle", "manage_channels")
+async def ekle(i: discord.Interaction, uye: discord.Member):
+    if not ticket_mi(i.channel):
+        return await cevapla(i, "Burası ticket değil.")
+    await i.channel.set_permissions(uye, view_channel=True, send_messages=True)
+    await cevapla(i, f"{uye.mention} eklendi.", gizli=False)
+
+
+@komut("çıkar", "Ticket'tan kişi çıkar", "manage_channels")
+async def cikar(i: discord.Interaction, uye: discord.Member):
+    if not ticket_mi(i.channel):
+        return await cevapla(i, "Burası ticket değil.")
+    await i.channel.set_permissions(uye, overwrite=None)
+    await cevapla(i, f"{uye} çıkarıldı.", gizli=False)
+
+
+@komut("rolpanel", "Butonla rol paneli kur", "administrator")
+async def rolpanel(i: discord.Interaction, rol: discord.Role, yazi: str = "Rol almak için butona bas:"):
+    if not guvenli_rol(rol):
+        return await cevapla(i, "Bu rol yetkili ya da botun rolünden yüksek.")
+    v = discord.ui.View(timeout=None)
+    v.add_item(RolButonu(rol.id, rol.name[:80]))
+    await i.channel.send(yazi[:2000], view=v, allowed_mentions=sessiz)
+    await cevapla(i, "Panel kuruldu.")
+
+
+# ---------- ÇEKİLİŞ KOMUTLARI ----------
+cek = app_commands.Group(name="çekiliş", description="Çekiliş", guild_only=True,
+                         default_permissions=discord.Permissions(manage_guild=True))
+tree.add_command(cek)
+
+
+@komut("başlat", "Çekiliş başlat", "manage_guild", cek)
+async def c_baslat(i: discord.Interaction, odul: str, dakika: app_commands.Range[int, 1, 43200],
+                   kazanan: app_commands.Range[int, 1, 20] = 1, rol_sarti: discord.Role = None):
+    bitis = int(time.time()) + dakika * 60
+    c = {"kanal": i.channel_id, "odul": odul[:200], "kazanan": kazanan, "bitis": bitis,
+         "katilan": [], "guild": i.guild_id, "rol": rol_sarti.id if rol_sarti else None}
+    await i.response.send_message(embed=cekilis_karti(c), view=CekilisButonu(), allowed_mentions=sessiz)
+    msg = await i.original_response()
+    db["cekilis"][str(msg.id)] = c
+    kaydet()
+
+
+async def c_bul(i, mesaj_id):
+    c = db["cekilis"].get(mesaj_id)
+    if c and c.get("guild", i.guild_id) == i.guild_id:
+        return c
+    await cevapla(i, "Çekiliş bulunamadı. Çekiliş mesajının ID'sini yaz.")
+
+
+@komut("bitir", "Çekilişi hemen bitir / yeniden çek", "manage_guild", cek)
+async def c_bitir(i: discord.Interaction, mesaj_id: str):
+    c = await c_bul(i, mesaj_id)
+    if c:
+        await cevapla(i, "Kazanan seçiliyor.")
+        await cekilis_bitir(c)
+
+
+@komut("iptal", "Çekilişi iptal et", "manage_guild", cek)
+async def c_iptal(i: discord.Interaction, mesaj_id: str):
+    if await c_bul(i, mesaj_id):
+        del db["cekilis"][mesaj_id]
+        kaydet()
+        await cevapla(i, "Çekiliş iptal edildi.")
+
+
+# ---------- GENEL ----------
+@komut("sor", "Yapay zekâya sor")
+@app_commands.checks.cooldown(1, 5)
+async def sor(i: discord.Interaction, soru: str):
+    await i.response.defer()
+    metin = await ai_cevap([{"role": "user", "content": soru}])
+    for n in range(0, len(metin), 2000):
+        await i.followup.send(metin[n:n + 2000], allowed_mentions=sessiz)
+
+
+async def ai_cevap(mesajlar):
+    try:
+        c = await ai.messages.create(model="claude-haiku-5-5", max_tokens=1500,
+                                     system=SISTEM, messages=mesajlar)
+        return "".join(b.text for b in c.content if b.type == "text") or "Buna cevap veremiyorum."
+    except Exception as e:
+        print("AI hatası:", e)
+        return "Yapay zekâ şu an kapalı."
+
+
+@komut("avatar", "Profil fotoğrafı")
+async def avatar(i: discord.Interaction, uye: discord.Member = None):
+    u = uye or i.user
+    e = kart(baslik=f"🖼️ {u.display_name}")
+    e.set_image(url=u.display_avatar.url)
+    await i.response.send_message(embed=e)
+
+
+@komut("kullanıcı", "Kullanıcı bilgisi")
+async def kullanici(i: discord.Interaction, uye: discord.Member = None):
+    u = uye or i.user
+    await cevapla(i, f"**{u}**\nID: {u.id}\nHesap: <t:{int(u.created_at.timestamp())}:D>\n"
+                     f"Katılım: <t:{int(u.joined_at.timestamp())}:D>\nEn yüksek rol: {u.top_role.name}", gizli=False)
+
+
+@komut("sunucu", "Sunucu bilgisi")
+async def sunucu(i: discord.Interaction):
+    g = i.guild
+    await cevapla(i, f"👥 Üye: **{g.member_count}**\n💬 Kanal: **{len(g.channels)}**\n🎭 Rol: **{len(g.roles)}**",
+                  False, f"🏰 {g.name}", MOR, g.icon.url if g.icon else None)
+
+
+@komut("ping", "Gecikme ve çalışma süresi")
+async def ping(i: discord.Interaction):
+    sure = dt.timedelta(seconds=int(time.time() - BASLADI))
+    await cevapla(i, f"🏓 {round(bot.latency * 1000)} ms | Açık: {sure}")
+
+
+ISLEMLER = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+            ast.Div: operator.truediv, ast.Mod: operator.mod, ast.Pow: operator.pow}
+
+
+def hesap(n):
+    if isinstance(n, ast.Constant) and type(n.value) in (int, float):
+        s = n.value
+    elif isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.USub):
+        s = -hesap(n.operand)
+    elif isinstance(n, ast.BinOp) and type(n.op) in ISLEMLER:
+        a, b = hesap(n.left), hesap(n.right)
+        if isinstance(n.op, ast.Pow) and (abs(a) > 1e6 or abs(b) > 10):
+            raise ValueError
+        s = ISLEMLER[type(n.op)](a, b)
+    else:
+        raise ValueError
+    if isinstance(s, complex) or abs(s) > 1e15:
+        raise ValueError
+    return s
+
+
+@komut("hesapla", "Hesap makinesi")
+async def hesapla(i: discord.Interaction, islem_: app_commands.Range[str, 1, 100]):
+    try:
+        await cevapla(i, f"{islem_} = {hesap(ast.parse(islem_, mode='eval').body)}", gizli=False)
+    except (ValueError, SyntaxError, ZeroDivisionError, OverflowError):
+        await cevapla(i, "Hesaplayamadım. Örnek: (5+3)*2")
+
+
+@komut("hatırlat", "Hatırlatıcı kur")
+async def hatirlat(i: discord.Interaction, dakika: app_commands.Range[int, 1, 43200], not_: str):
+    if sum(h["kisi"] == i.user.id for h in db["hatirlat"]) >= 5:
+        return await cevapla(i, "En fazla 5 hatırlatman olabilir.")
+    db["hatirlat"].append({"zaman": time.time() + dakika * 60, "kisi": i.user.id,
+                           "kanal": i.channel_id, "not": not_[:500]})
+    kaydet()
+    await cevapla(i, f"⏰ {dakika} dakika sonra hatırlatacağım.")
+
+
+@komut("anket", "Anket aç")
+async def anket(i: discord.Interaction, soru: str, secenek1: str, secenek2: str, secenek3: str = None):
+    p = discord.Poll(question=soru[:300], duration=dt.timedelta(hours=24))
+    for s in (secenek1, secenek2, secenek3):
+        if s:
+            p.add_answer(text=s[:55])
+    await i.response.send_message(poll=p)
+
+
+@komut("öneri", "Öneri gönder")
+async def oneri(i: discord.Interaction, metin: str):
+    await i.response.send_message(f"💡 **Öneri** ({i.user.mention}):\n{metin[:1800]}", allowed_mentions=sessiz)
+    msg = await i.original_response()
+    await msg.add_reaction("✅")
+    await msg.add_reaction("❌")
+
+
+@komut("duyuru", "Embed duyuru gönder", "manage_guild")
+async def duyuru(i: discord.Interaction, baslik: str, metin: str):
+    await i.channel.send(embed=discord.Embed(title=baslik[:256], description=metin[:4000], color=0x3498db))
+    await cevapla(i, "Gönderildi.")
+
+
+@komut("afk", "AFK ol")
+async def afk(i: discord.Interaction, sebep: str = "AFK"):
+    db["afk"][f"{i.guild_id}-{i.user.id}"] = sebep[:200]
+    kaydet()
+    await cevapla(i, "😴 AFK oldun.")
+
+
+@komut("seviye", "Seviyeni gör")
+async def seviye(i: discord.Interaction, uye: discord.Member = None):
+    u = uye or i.user
+    xp = db["xp"].get(f"{i.guild_id}-{u.id}", 0)
+    await cevapla(i, f"⭐ {u.display_name}: Seviye {xp // 100} ({xp} XP)", gizli=False)
+
+
+@komut("liderlik", "En yüksek XP")
+async def liderlik(i: discord.Interaction):
+    on = f"{i.guild_id}-"
+    liste = sorted(((v, k[len(on):]) for k, v in db["xp"].items() if k.startswith(on)), reverse=True)[:10]
+    await cevapla(i, "\n".join(f"{n}. <@{u}> — {x} XP" for n, (x, u) in enumerate(liste, 1)) or "Henüz XP yok.", gizli=False)
+
+
+@komut("zar", "Zar at")
+async def zar(i: discord.Interaction):
+    await cevapla(i, f"🎲 {random.randint(1, 6)}", gizli=False)
+
+
+@komut("yazıtura", "Yazı tura")
+async def yazitura(i: discord.Interaction):
+    await cevapla(i, random.choice(["🪙 Yazı", "🪙 Tura"]), gizli=False)
+
+
+@tree.command(name="yardım", description="Komut listesi")
+async def yardim(i: discord.Interaction):
+    e = kart("Yapay zekâ için /sor yaz ya da beni etiketle.", "✨ KOMUT MENÜSÜ ✨", MOR,
+             bot.user.display_avatar.url)
+    e.add_field(name="🛡️ Moderasyon", inline=False,
+                value="/ban /unban /kick /mute /unmute /warn /warnings /temizle /kilitle /kilitaç /yavaşmod")
+    e.add_field(name="🎫 Ticket ve Rol", inline=False, value="/ticketpanel /kapat /ekle /çıkar /rolpanel")
+    e.add_field(name="🎉 Çekiliş", inline=False, value="/çekiliş başlat • bitir • iptal")
+    e.add_field(name="🎲 Eğlence", inline=False, value="/zar /yazıtura /anket /seviye /liderlik")
+    e.add_field(name="🔧 Araçlar", inline=False,
+                value="/sor /avatar /kullanıcı /sunucu /ping /hesapla /hatırlat /öneri /duyuru /afk")
+    e.add_field(name="⚙️ Ayarlar", inline=False,
+                value="/ayar log • hoşgeldin • otorol • yetkili • automod • özelses")
+    await i.response.send_message(embed=e, ephemeral=True)
+
+
+@tree.error
+async def hata(i: discord.Interaction, e):
+    print("Komut hatası:", e)
+    metin = "İşlem yapılamadı. Yetkini ve botun yetkilerini kontrol et."
+    if isinstance(e, app_commands.CommandOnCooldown):
+        metin = "Biraz bekle."
+    gonder = i.followup.send if i.response.is_done() else i.response.send_message
+    await gonder(embed=kart(metin, "❌ Hata", KIRMIZI), ephemeral=True)
+
+
+# ================= OLAYLAR =================
+spam = defaultdict(lambda: deque(maxlen=6))
+girisler = defaultdict(lambda: deque(maxlen=8))
+son_xp, son_ai, ozel_odalar = {}, {}, set()
+
+
+def kural_ihlali(m):
+    t = m.content.lower()
+    if re.search(r"discord(\.gg|(app)?\.com/invite)/", t):
+        return "davet linki"
+    if re.search(r"https?://", t):
+        return "link"
+    if set(re.findall(r"\w+", t)) & set(KUFURLER):
+        return "küfür"
+    harf = [c for c in m.content if c.isalpha()]
+    if len(harf) > 12 and sum(c.isupper() for c in harf) / len(harf) > 0.7:
+        return "çok büyük harf"
+    if len(m.mentions) > 5:
+        return "toplu etiket"
+    q = spam[(m.guild.id, m.author.id)]
+    q.append(time.time())
+    if len(q) == 6 and q[-1] - q[0] < 6:
+        return "spam"
+
+
+async def denetle(m):
+    if not ayar(m.guild.id).get("automod") or m.author.guild_permissions.manage_messages:
+        return False
+    neden = kural_ihlali(m)
+    if not neden:
+        return False
+    try:
+        await m.delete()
+        await m.channel.send(f"{m.author.mention}, {neden} yasak.", delete_after=5)
+    except discord.HTTPException as e:
+        print("Automod hatası:", e)
+    await logla(m.guild, f"🚫 {m.author} ({neden}): {m.content[:500]}")
+    return True
+
+
+@bot.event
+async def on_message(m):
+    if m.author.bot or not m.guild or not isinstance(m.author, discord.Member):
+        return
+    if await denetle(m):
+        return
+    anahtar, simdi = f"{m.guild.id}-{m.author.id}", time.time()
+    if db["afk"].pop(anahtar, None):
+        kaydet()
+        await m.channel.send(f"Tekrar hoş geldin {m.author.display_name}!", delete_after=5)
+    for u in m.mentions[:3]:
+        sebep = db["afk"].get(f"{m.guild.id}-{u.id}")
+        if sebep:
+            await m.channel.send(f"😴 {u.display_name} AFK: {sebep}", allowed_mentions=sessiz)
+    if simdi - son_xp.get(anahtar, 0) > 60:
+        son_xp[anahtar] = simdi
+        xp = db["xp"][anahtar] = db["xp"].get(anahtar, 0) + 10
+        kaydet()
+        if xp % 100 == 0:
+            await m.channel.send(f"🎉 {m.author.mention} seviye {xp // 100} oldu!")
+
+    otomatik = ticket_mi(m.channel) and m.channel.topic != "devralindi" and os.getenv("ANTHROPIC_API_KEY")
+    if not (otomatik or bot.user in m.mentions) or simdi - son_ai.get(anahtar, 0) < 5:
+        return
+    son_ai[anahtar] = simdi
+    gecmis = [{"role": "assistant" if x.author == bot.user else "user", "content": x.clean_content}
+              async for x in m.channel.history(limit=12) if x.content]
+    gecmis.reverse()
+    while gecmis and gecmis[0]["role"] != "user":
+        gecmis.pop(0)
+    if gecmis:
+        async with m.channel.typing():
+            metin = await ai_cevap(gecmis)
+        await m.reply(metin[:2000], allowed_mentions=sessiz)
+
+
+@bot.event
+async def on_member_join(u):
+    await logla(u.guild, f"📥 {u} katıldı")
+    rol = u.guild.get_role(ayar(u.guild.id).get("otorol", 0))
+    if rol and guvenli_rol(rol):
+        await u.add_roles(rol)
+    k = kanal_al(u.guild, "hosgeldin") or u.guild.system_channel
+    if k:
+        await k.send(u.mention, embed=kart(
+            f"Sunucumuza hoş geldin {u.mention}!\nSeninle **{u.guild.member_count}** kişi olduk. 🎊",
+            "👋 HOŞ GELDİN", YESIL, u.display_avatar.url))
+    q = girisler[u.guild.id]
+    q.append(time.time())
+    if len(q) == 8 and q[-1] - q[0] < 20:
+        q.clear()
+        await logla(u.guild, "🚨 Raid şüphesi: 20 saniyede 8 kişi katıldı!")
+
+
+@bot.event
+async def on_member_remove(u):
+    await logla(u.guild, f"📤 {u} ayrıldı")
+    k = kanal_al(u.guild, "hosgeldin")
+    if k:
+        await k.send(f"👋 {u.display_name} aramızdan ayrıldı.", allowed_mentions=sessiz)
+
+
+@bot.event
+async def on_message_delete(m):
+    if m.guild and not m.author.bot:
+        await logla(m.guild, f"🗑️ {m.author} mesajı silindi ({m.channel.name}): {m.content[:1500]}")
+
+
+@bot.event
+async def on_message_edit(a, b):
+    if a.guild and not a.author.bot and a.content != b.content:
+        await logla(a.guild, f"✏️ {a.author}: {a.content[:800]} → {b.content[:800]}")
+
+
+@bot.event
+async def on_member_ban(g, u):
+    await logla(g, f"🔨 {u} banlandı")
+
+
+@bot.event
+async def on_member_unban(g, u):
+    await logla(g, f"🔓 {u} banı kaldırıldı")
+
+
+@bot.event
+async def on_voice_state_update(u, once, sonra):
+    if once.channel == sonra.channel:
+        return
+    await logla(u.guild, f"🔊 {u}: {once.channel or 'yok'} → {sonra.channel or 'yok'}")
+    if sonra.channel and sonra.channel.id == ayar(u.guild.id).get("ozelses"):
+        oda = await u.guild.create_voice_channel(f"🔊 {u.display_name}", category=sonra.channel.category,
+                                                 overwrites={u: discord.PermissionOverwrite(manage_channels=True)})
+        ozel_odalar.add(oda.id)
+        await u.move_to(oda)
+    if once.channel and once.channel.id in ozel_odalar and not once.channel.members:
+        ozel_odalar.discard(once.channel.id)
+        await once.channel.delete()
+
+
+bot.run(os.environ["DISCORD_TOKEN"])
